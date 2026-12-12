@@ -155,7 +155,11 @@ impl AppContext {
         if !config.player.engine.eq_ignore_ascii_case("mpv") {
             anyhow::bail!("不支持的播放器引擎: {}", config.player.engine);
         }
-        lx_source::configure_network(&config.network.proxy_url, config.network.timeout);
+        lx_source::configure_network(
+            &config.network.proxy_url,
+            config.network.timeout,
+            config.network.wy_sync_min_interval_ms,
+        );
         let player: Arc<dyn Player> = Arc::new(lx_player::engine::MpvEngine::new()?);
         player.set_volume(config.player.volume);
         player.set_playback_speed(config.player.playback_speed);

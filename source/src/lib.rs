@@ -25,8 +25,10 @@ pub mod http;
 /// [`adapter_musid::network_budget`]：之后装配的 musid-dli provider 建在它
 /// 上面，已装配的在预算变化后的第一次请求上换用新句柄
 /// （docs/MUSID_DLI_ADAPTER.md §16）。
-pub fn configure_network(proxy_url: &str, timeout_secs: u64) {
+pub fn configure_network(proxy_url: &str, timeout_secs: u64, wy_sync_min_interval_ms: u64) {
     http::configure(proxy_url, timeout_secs);
+    // 网易云远程歌单同步的最小请求间隔；只影响同步作用域内的请求。
+    wy::set_min_interval_ms(wy_sync_min_interval_ms);
     #[cfg(feature = "musid-dli-adapter")]
     adapter_musid::network_budget::set(proxy_url, timeout_secs);
 }

@@ -1349,9 +1349,9 @@ pub(crate) mod transport_live {
         #[test]
         fn configure_network_feeds_the_budget() {
             let _serial = network_budget::lock_for_tests();
-            crate::configure_network("", 16);
+            crate::configure_network("", 16, 0);
             let budget = network_budget::current();
-            crate::configure_network("", 15);
+            crate::configure_network("", 15, 0);
             assert_eq!(
                 budget,
                 TransportInjection::new(None, 16),

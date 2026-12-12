@@ -293,6 +293,8 @@ enum SettingsEnumPicker {
     EnabledSources,
     // 数值档位菜单：候选值来自下面的 `*_STEPS` 常量，选中即写入配置。
     NetworkTimeout,
+    /// 网易云远程歌单同步的最小请求间隔（毫秒），0 = 不限速。
+    WySyncInterval,
     MaxFps,
     PageStep,
     PlaybackSpeed,
@@ -325,6 +327,7 @@ impl SettingsEnumPicker {
             Self::LyricOffset => SETTING_ROW_LYRIC_OFFSET,
             Self::EnabledSources => SETTING_ROW_SOURCE_ENABLED,
             Self::NetworkTimeout => SETTING_ROW_NETWORK_TIMEOUT,
+            Self::WySyncInterval => SETTING_ROW_WY_SYNC_INTERVAL,
             Self::MaxFps => SETTING_ROW_MAX_FPS,
             Self::PageStep => SETTING_ROW_PAGE_STEP,
             Self::PlaybackSpeed => SETTING_ROW_PLAYBACK_SPEED,
@@ -424,6 +427,9 @@ fn row_help(category: SettingsCategory, label: &str) -> Option<&'static str> {
         (C::Interface, "网络超时") => {
             Some("请求音源接口的超时时间；超时自动重试一次。修改立即生效。")
         }
+        (C::Interface, "网易云同步间隔") => Some(
+            "远程歌单同步时相邻网易云请求的最小间隔；0 不限速。出现“操作频繁”时调大，立即生效，不影响搜索和播放。",
+        ),
         (C::Interface, "高清封面") => {
             Some("用终端图形协议渲染高分辨率封面（需要终端支持，占带宽更多）。")
         }
@@ -679,6 +685,7 @@ const SETTING_ROW_LYRIC_OFFSET: &str = "lyric-offset";
 const SETTING_ROW_SOURCE_ENABLED: &str = "source-enabled";
 // 数值档位取值菜单的行标识（与上面的枚举行同一套"行 + 取值"契约）。
 const SETTING_ROW_NETWORK_TIMEOUT: &str = "network-timeout";
+const SETTING_ROW_WY_SYNC_INTERVAL: &str = "wy-sync-interval";
 const SETTING_ROW_MAX_FPS: &str = "max-fps";
 const SETTING_ROW_PAGE_STEP: &str = "page-step";
 const SETTING_ROW_PLAYBACK_SPEED: &str = "playback-speed";
@@ -1087,6 +1094,18 @@ fn build_settings_rows(
         "网络超时",
         RowPlan::Menu(SettingsEnumPicker::NetworkTimeout),
         &format!("{} 秒", config.network.timeout),
+        palette,
+    );
+    rows.value(
+        C::Interface,
+        K::Enum,
+        "网易云同步间隔",
+        RowPlan::Menu(SettingsEnumPicker::WySyncInterval),
+        &if config.network.wy_sync_min_interval_ms == 0 {
+            "不限速".to_string()
+        } else {
+            format!("{} ms", config.network.wy_sync_min_interval_ms)
+        },
         palette,
     );
 
@@ -2676,7 +2695,11 @@ impl SettingsPage {
             let bands = config.player.equalizer_bands.clone();
             let lyric_offset = config.lyric.offset;
             let source_preferences = (config.source.default, config.source.enabled.clone());
-            let network = (config.network.proxy_url.clone(), config.network.timeout);
+            let network = (
+                config.network.proxy_url.clone(),
+                config.network.timeout,
+                config.network.wy_sync_min_interval_ms,
+            );
             let speed = config.player.playback_speed;
             let history_limit = config.player.history_limit;
             let save_result = crate::config::loader::save(&config, &ctx.config_path);
@@ -2701,9 +2724,12 @@ impl SettingsPage {
             ctx.source_manager
                 .update_source_preferences(source_preferences.0, &source_preferences.1);
         }
-        if row == SETTING_ROW_NETWORK_TIMEOUT {
-            // 超时变化要重建音源 HTTP 客户端才生效（与旧循环键同一路径）。
-            lx_source::configure_network(&network.0, network.1);
+        if matches!(
+            row,
+            SETTING_ROW_NETWORK_TIMEOUT | SETTING_ROW_WY_SYNC_INTERVAL
+        ) {
+            // 超时/限速变化要重建音源 HTTP 客户端并刷新限速值（与旧循环键同一路径）。
+            lx_source::configure_network(&network.0, network.1, network.2);
         }
         if row == SETTING_ROW_PLAYBACK_SPEED {
             self.set_status(ctx.set_playback_speed_value(speed));
@@ -2727,14 +2753,17 @@ impl SettingsPage {
             }
             (KeyModifiers::NONE, KeyCode::Enter) => {
                 let proxy = self.proxy_input.trim().to_string();
-                let timeout = {
+                let (timeout, interval) = {
                     let mut config = ctx.config.write().unwrap_or_else(|e| e.into_inner());
                     config.network.proxy_url = proxy.clone();
-                    let timeout = config.network.timeout;
+                    let network = (
+                        config.network.timeout,
+                        config.network.wy_sync_min_interval_ms,
+                    );
                     self.set_saved_status(crate::config::loader::save(&config, &ctx.config_path));
-                    timeout
+                    network
                 };
-                lx_source::configure_network(&proxy, timeout);
+                lx_source::configure_network(&proxy, timeout, interval);
                 self.proxy_input_mode = false;
                 self.proxy_input.clear();
             }
@@ -5256,6 +5285,18 @@ fn enum_menu(
             config.network.timeout,
             |step| format!("{step} 秒"),
         ),
+        SettingsEnumPicker::WySyncInterval => steps_menu(
+            " 网易云同步间隔 ",
+            &WY_SYNC_INTERVAL_STEPS,
+            config.network.wy_sync_min_interval_ms,
+            |step| {
+                if step == 0 {
+                    "不限速".to_string()
+                } else {
+                    format!("{step} ms")
+                }
+            },
+        ),
         SettingsEnumPicker::MaxFps => steps_menu(
             " 最大 FPS ",
             &FPS_STEPS,
@@ -5583,6 +5624,18 @@ fn apply_setting_choice(
             let timeout = parse_step_choice(value, &TIMEOUT_STEPS)?;
             config.network.timeout = timeout;
             Some(format!("网络超时: {timeout} 秒"))
+        }
+        SETTING_ROW_WY_SYNC_INTERVAL => {
+            let interval = parse_step_choice(value, &WY_SYNC_INTERVAL_STEPS)?;
+            config.network.wy_sync_min_interval_ms = interval;
+            Some(format!(
+                "网易云同步间隔: {}",
+                if interval == 0 {
+                    "不限速".to_string()
+                } else {
+                    format!("{interval} ms")
+                }
+            ))
         }
         SETTING_ROW_MAX_FPS => {
             let fps = parse_step_choice(value, &FPS_STEPS)? as u32;
@@ -6049,6 +6102,8 @@ pub(crate) fn next_quality(quality: Quality) -> Quality {
 
 /// 网络超时（秒）。
 const TIMEOUT_STEPS: [u64; 5] = [5, 10, 15, 30, 60];
+/// 网易云同步最小请求间隔（毫秒），0 = 不限速。
+const WY_SYNC_INTERVAL_STEPS: [u64; 5] = [0, 500, 1_000, 2_000, 5_000];
 /// 界面刷新率上限（FPS）。
 const FPS_STEPS: [u64; 4] = [10, 20, 30, 60];
 /// PageUp/PageDown 翻页行数。

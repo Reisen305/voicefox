@@ -14,6 +14,11 @@ pub mod url;
 
 use serde_json::Value;
 
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use tokio::sync::Mutex;
+use tokio::time::{Duration, Instant};
+
 use async_trait::async_trait;
 
 use lx_core::model::leaderboard::LeaderboardInfo;
@@ -106,6 +111,65 @@ const THROTTLE_CODE: i64 = 405;
 const THROTTLE_RETRIES: usize = 4;
 const THROTTLE_BACKOFF_MS: [u64; THROTTLE_RETRIES] = [600, 1_200, 2_400, 4_000];
 
+/// 远程歌单同步的最小请求间隔上限（毫秒）；配置值在注入时钳制到 0..=5000。
+const MAX_SYNC_MIN_INTERVAL_MS: u64 = 5_000;
+/// 当前最小间隔；0 表示不限速。同步之外不受影响。
+static SYNC_MIN_INTERVAL_MS: AtomicU64 = AtomicU64::new(0);
+/// 同步作用域的重入计数；只在大于 0 时限速。
+static SYNC_ACTIVE: AtomicUsize = AtomicUsize::new(0);
+/// 上一次发出请求的时间；持 tokio 锁跨 await，保证并发请求也严格间隔。
+static LAST_SEND: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
+
+/// 注入同步限速值（毫秒）。两端钳制，配置文件与设置页走同一条路径。
+pub fn set_min_interval_ms(ms: u64) {
+    SYNC_MIN_INTERVAL_MS.store(ms.clamp(0, MAX_SYNC_MIN_INTERVAL_MS), Ordering::Relaxed);
+}
+
+/// 同步作用域守卫：存活期间所有 wy 公开 GET 按最小间隔发送。
+///
+/// 由 `WySyncProvider` 在拉取歌单期间持有；退出作用域（含错误路径）后
+/// 立刻恢复不限速，搜索/播放等路径不受影响。
+#[must_use = "守卫必须在同步期间持有，离开作用域才恢复不限速"]
+pub struct SyncThrottleGuard;
+
+impl Drop for SyncThrottleGuard {
+    fn drop(&mut self) {
+        SYNC_ACTIVE.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// 开启一段同步限速作用域；可重入，非线性路径靠 RAII 自动退出。
+pub fn sync_throttle_scope() -> SyncThrottleGuard {
+    SYNC_ACTIVE.fetch_add(1, Ordering::AcqRel);
+    SyncThrottleGuard
+}
+
+/// 纯计算：距离下一次允许发送还需等待多久。便于无真实时间依赖的单测。
+fn wait_needed(last: Option<Instant>, interval: Duration, now: Instant) -> Option<Duration> {
+    last.and_then(|last| {
+        let elapsed = now.saturating_duration_since(last);
+        // 必须用惰性 `then`：`then_some` 会提前求值，间隔已过时会做负减法而 panic。
+        (elapsed < interval).then(|| interval - elapsed)
+    })
+}
+
+/// 同步作用域内，在每次实际发出请求前按最小间隔等待。
+async fn throttle_before_send() {
+    if SYNC_ACTIVE.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let ms = SYNC_MIN_INTERVAL_MS.load(Ordering::Relaxed);
+    if ms == 0 {
+        return;
+    }
+    let interval = Duration::from_millis(ms);
+    let mut last = LAST_SEND.get_or_init(|| Mutex::new(None)).lock().await;
+    if let Some(wait) = wait_needed(*last, interval, Instant::now()) {
+        tokio::time::sleep(wait).await;
+    }
+    *last = Some(Instant::now());
+}
+
 /// 带频控退避的网易云公开 GET。
 ///
 /// 只处理「HTTP 200 但 `code` 不是 200」这一层：`code=405` 按固定阶梯退避重试，
@@ -114,6 +178,8 @@ const THROTTLE_BACKOFF_MS: [u64; THROTTLE_RETRIES] = [600, 1_200, 2_400, 4_000];
 pub(crate) async fn get_json(url: &str, what: &str) -> Result<Value, FetchError> {
     let mut throttle_attempt = 0usize;
     loop {
+        // 同步作用域内每次发送（含重试）都受最小间隔约束。
+        throttle_before_send().await;
         let json: Value = with_cookie(http::client().get(url))
             .header("User-Agent", USER_AGENT)
             .header("Referer", REFERER)
@@ -281,5 +347,65 @@ impl MusicSource for WySource {
         limit: u32,
     ) -> Result<SearchResult, SearchError> {
         leaderboard::get_list(id, page, limit).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wait_needed_only_waits_when_the_interval_has_not_elapsed() {
+        let last = Instant::now();
+        let interval = Duration::from_millis(100);
+        assert_eq!(wait_needed(None, interval, last), None);
+        assert_eq!(
+            wait_needed(Some(last), interval, last + Duration::from_millis(40)),
+            Some(Duration::from_millis(60))
+        );
+        assert_eq!(
+            wait_needed(Some(last), interval, last + Duration::from_millis(150)),
+            None
+        );
+    }
+
+    #[test]
+    fn min_interval_is_clamped_to_the_supported_range() {
+        set_min_interval_ms(9_999);
+        assert_eq!(
+            SYNC_MIN_INTERVAL_MS.load(Ordering::Relaxed),
+            MAX_SYNC_MIN_INTERVAL_MS
+        );
+        set_min_interval_ms(0);
+        assert_eq!(SYNC_MIN_INTERVAL_MS.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn throttle_applies_only_inside_the_sync_scope() {
+        set_min_interval_ms(100);
+        {
+            let mut last = LAST_SEND.get_or_init(|| Mutex::new(None)).lock().await;
+            *last = None;
+        }
+        // 作用域外：即使配置了间隔也不等待。
+        let before = Instant::now();
+        throttle_before_send().await;
+        throttle_before_send().await;
+        assert_eq!(before.elapsed(), Duration::ZERO);
+
+        // 作用域内：相邻两次发送至少间隔 100ms。
+        {
+            let _scope = sync_throttle_scope();
+            let before = Instant::now();
+            throttle_before_send().await;
+            throttle_before_send().await;
+            assert!(before.elapsed() >= Duration::from_millis(100));
+        }
+
+        // 守卫退出后立即恢复不限速。
+        let before = Instant::now();
+        throttle_before_send().await;
+        assert_eq!(before.elapsed(), Duration::ZERO);
+        set_min_interval_ms(0);
     }
 }

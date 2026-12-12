@@ -6,6 +6,9 @@ use crate::traits::player::EqualizerBand;
 
 pub const CURRENT_CONFIG_VERSION: u32 = 17;
 
+/// 网易云请求默认最小间隔（毫秒），仅作用于远程歌单同步作用域。
+pub const DEFAULT_WY_SYNC_MIN_INTERVAL_MS: u64 = 1_000;
+
 /// 侧边栏背景样式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -378,6 +381,9 @@ impl Default for LyricConfig {
 pub struct NetworkConfig {
     pub proxy_url: String,
     pub timeout: u64,
+    /// 网易云远程歌单同步期间，相邻 API 请求的最小间隔（毫秒）。
+    /// 0 表示不限速；范围 0..=5000。搜索/播放等同步之外的请求不受影响。
+    pub wy_sync_min_interval_ms: u64,
 }
 
 impl Default for NetworkConfig {
@@ -385,6 +391,7 @@ impl Default for NetworkConfig {
         Self {
             proxy_url: String::new(),
             timeout: 15,
+            wy_sync_min_interval_ms: DEFAULT_WY_SYNC_MIN_INTERVAL_MS,
         }
     }
 }

@@ -121,7 +121,11 @@ impl ApplicationRuntime {
         config_path: PathBuf,
         player: Arc<dyn PlayerBackend>,
     ) -> anyhow::Result<Self> {
-        lx_source::configure_network(&config.network.proxy_url, config.network.timeout);
+        lx_source::configure_network(
+            &config.network.proxy_url,
+            config.network.timeout,
+            config.network.wy_sync_min_interval_ms,
+        );
         player.set_volume(config.player.volume);
         player.set_playback_speed(config.player.playback_speed);
         player.set_audio_output_device(&config.player.audio_device);

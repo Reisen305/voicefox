@@ -52,6 +52,8 @@ impl WySyncProvider {
     /// 歌单并记进 `failed`，不影响其余歌单：调用方拿到 `failed` 后会走增量合并，
     /// 这些歌单在缓存里的旧数据得以保留。
     async fn fetch_user_collections(&self) -> Result<WyCollections, SyncError> {
+        // 整段拉取（歌单列表 + 每个详情 + 歌曲详情批量）都处于限速作用域。
+        let _throttle = wy::sync_throttle_scope();
         if !self.source.is_logged_in() {
             return Err(SyncError::NotLoggedIn(self.source_name().into()));
         }
@@ -209,6 +211,7 @@ impl SyncProvider for WySyncProvider {
         // 只拉这一个歌单的详情。默认实现会走 list_collections，
         // 也就是把用户全部歌单连同每一条的详情再拉一遍（会触发网易云频控），
         // 而且单个歌单详情失败会被折叠成「未找到」，真实原因丢掉。
+        let _throttle = wy::sync_throttle_scope();
         if !self.source.is_logged_in() {
             return Err(SyncError::NotLoggedIn(self.source_name().into()));
         }
